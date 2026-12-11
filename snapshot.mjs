@@ -23,7 +23,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 1100, height: 1600 },
     deviceScaleFactor: 2, // sharp on a phone screen
-    colorScheme: 'dark', // change to 'dark' if you prefer
+    colorScheme: 'light', // change to 'dark' if you prefer
   });
 
   // Notion keeps background connections open, so 'networkidle' never fires.
@@ -45,24 +45,38 @@ try {
   }
   if (!table) throw new Error('Could not find a table on the page');
 
-  await table.scrollIntoViewIfNeeded();
+  // Notion sometimes re-renders the table just after it first appears, which
+  // detaches the element we found. Let the page settle, then retry the
+  // capture a few times, finding the table again on each attempt.
   await page.evaluate(() => document.fonts.ready);
-
-  // Hide floating overlays (Notion's top bar, "Get Notion" banners, etc.)
-  // that could cover the table, without touching anything that contains it.
-  const handle = await table.elementHandle();
-  await page.evaluate((tableEl) => {
-    for (const el of document.querySelectorAll('body *')) {
-      if (el.contains(tableEl)) continue;
-      const pos = getComputedStyle(el).position;
-      if (pos === 'fixed' || pos === 'sticky') el.style.visibility = 'hidden';
-    }
-  }, handle);
-
-  await page.waitForTimeout(1500); // let images/emoji settle
-
+  await page.waitForTimeout(5000);
   await mkdir(OUT_DIR, { recursive: true });
-  const raw = await table.screenshot();
+
+  let raw = null;
+  for (let attempt = 1; attempt <= 4 && !raw; attempt++) {
+    try {
+      await table.waitFor({ state: 'visible', timeout: 30_000 });
+      await table.scrollIntoViewIfNeeded({ timeout: 10_000 });
+
+      // Hide floating overlays (Notion's top bar, "Get Notion" banners, etc.)
+      // that could cover the table, without touching anything that contains it.
+      await table.evaluate((tableEl) => {
+        for (const el of document.querySelectorAll('body *')) {
+          if (el.contains(tableEl)) continue;
+          const pos = getComputedStyle(el).position;
+          if (pos === 'fixed' || pos === 'sticky') el.style.visibility = 'hidden';
+        }
+      });
+
+      await page.waitForTimeout(1500); // let images/emoji settle
+      raw = await table.screenshot({ timeout: 30_000 });
+    } catch (err) {
+      console.log(`Attempt ${attempt} failed: ${err.message.split('\n')[0]}`);
+      if (attempt === 4) throw err;
+      await page.waitForTimeout(3000);
+    }
+  }
+
   // Trim any remaining blank border, then add a small even margin.
   await sharp(raw)
     .trim({ threshold: 10 })
